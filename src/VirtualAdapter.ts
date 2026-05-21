@@ -1133,6 +1133,14 @@ export class VirtualAdapter {
 			return this.orig().rename(normalizedPath, newNormalizedPath);
 		}
 
+		console.log('[FolderBridge] rename', {
+			src: normalizedPath,
+			dst: newNormalizedPath,
+			srcMountId: srcMount?.id ?? 'vault',
+			dstMountId: dstMount?.id ?? 'vault',
+			crossBoundary: !(srcMount && dstMount && srcMount.id === dstMount.id),
+		});
+
 		if (srcMount && dstMount && srcMount.id === dstMount.id) {
 			// Rename within the same mount
 			if (srcMount.readOnly) { this.warnReadOnly(srcMount); return; }
@@ -1235,28 +1243,89 @@ export class VirtualAdapter {
 			return;
 		}
 
-		// Cross-boundary move: src and dst are on different mounts or one is in the plain vault.
-		// Delegate to CrossBoundaryMover which does read → write → delete atomically at application level.
-		if (this.crossBoundaryMover) {
-			logger.debug('[FolderBridge VirtualAdapter] rename() delegating cross-boundary move', {
-				src: normalizedPath,
-				dst: newNormalizedPath,
-			});
-			// Determine if source is a folder
-			const srcStat = await this.stat(normalizedPath).catch(() => null);
-			if (srcStat?.type === 'folder') {
-				await this.crossBoundaryMover.moveFolderCrossBoundary(normalizedPath, newNormalizedPath, 'rename→folder');
-			} else {
-				await this.crossBoundaryMover.moveCrossBoundary(normalizedPath, newNormalizedPath, 'rename→file');
-			}
+		// Cross-boundary move: src and dst are in different mounts (or one is in the
+		// plain vault). An atomic OS rename is impossible across adapter boundaries,
+		// so we emulate it with a copy-then-delete sequence.
+		// The copy() method already handles every combination of local/WebDAV/S3/SFTP
+		// adapters on both ends, so we delegate to it rather than duplicating logic.
+		console.log('[FolderBridge] rename: cross-boundary move detected, using copy+delete', {
+			src: normalizedPath,
+			dst: newNormalizedPath,
+			srcMountId: srcMount?.id ?? 'vault',
+			dstMountId: dstMount?.id ?? 'vault',
+		});
+
+		// Destination readOnly guard — copy() checks this but we want a clear early exit
+		if (dstMount?.readOnly) {
+			this.warnReadOnly(dstMount);
 			return;
 		}
-		// CrossBoundaryMover not yet wired up — fall back to error
-		throw new Error(
-			`Folder Bridge: Cannot move between different mounts or between a mount and the vault ` +
-			`("${normalizedPath}" → "${newNormalizedPath}"). ` +
-			`Please update your plugin version or report this as a bug.`
-		);
+
+		// Perform the copy first; if it fails the source is left untouched
+		try {
+			await this.copy(normalizedPath, newNormalizedPath);
+			console.log('[FolderBridge] rename: cross-boundary copy succeeded, deleting source', { src: normalizedPath });
+		} catch (copyErr) {
+			console.error('[FolderBridge] rename: cross-boundary copy failed, source preserved', { src: normalizedPath, error: copyErr });
+			throw new Error(
+				`Folder Bridge: Could not move "${normalizedPath}" to "${newNormalizedPath}" — ` +
+				`the copy step failed: ${(copyErr as Error).message}`
+			);
+		}
+
+		// Only delete the source after the copy is confirmed to have succeeded
+		try {
+			if (srcMount) {
+				// Source is on a mount — use the adapter's own delete path
+				if (this.dryRun) {
+					console.log('[FolderBridge DryRun] rename: would delete source after cross-boundary copy', { src: normalizedPath });
+					return;
+				}
+				const srcWebDAV = this.getWebDAV(srcMount);
+				if (srcWebDAV) {
+					await srcWebDAV.remove(this.toServerPath(normalizedPath, srcMount));
+				} else {
+					const srcS3 = this.getS3(srcMount);
+					if (srcS3) {
+						await srcS3.remove(this.toServerPath(normalizedPath, srcMount));
+					} else {
+						const srcSFTP = this.getSFTP(srcMount);
+						if (srcSFTP) {
+							await srcSFTP.remove(this.toServerPath(normalizedPath, srcMount));
+						} else {
+							const srcReal = this.toReal(normalizedPath, srcMount);
+							await fs.promises.rm(srcReal, { recursive: true, force: true });
+						}
+					}
+				}
+			} else {
+				// Source is in the plain vault — use the original adapter
+				if (this.dryRun) {
+					console.log('[FolderBridge DryRun] rename: would delete vault source after cross-boundary copy', { src: normalizedPath });
+					return;
+				}
+				if (typeof this.orig().remove === 'function') {
+					await this.orig().remove(normalizedPath);
+				} else {
+					await this.orig().trashLocal(normalizedPath);
+				}
+			}
+			await this.notifyDelete(normalizedPath);
+			console.log('[FolderBridge] rename: cross-boundary move complete', { src: normalizedPath, dst: newNormalizedPath });
+		} catch (deleteErr) {
+			// The copy already succeeded, so the file is now in both places.
+			// Surface a clear warning rather than silently failing.
+			console.error('[FolderBridge] rename: cross-boundary copy succeeded but source delete failed', {
+				src: normalizedPath,
+				dst: newNormalizedPath,
+				error: deleteErr,
+			});
+			new Notice(
+				`Folder Bridge: File moved to "${newNormalizedPath}" but the original at ` +
+				`"${normalizedPath}" could not be deleted — please remove it manually.`,
+				10000
+			);
+		}
 	}
 
 	async copy(normalizedPath: string, newNormalizedPath: string): Promise<void> {
