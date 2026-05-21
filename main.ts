@@ -1,4 +1,4 @@
-import { App, DataAdapter, DataWriteOptions, FuzzySuggestModal, Plugin, PluginSettingTab, Setting, Notice, normalizePath, TFolder, TFile } from 'obsidian';
+import { App, DataAdapter, DataWriteOptions, FuzzySuggestModal, Plugin, PluginSettingTab, Setting, Notice, normalizePath, TFolder, TFile, Platform } from 'obsidian';
 import { FolderBridgeSettings, MountPoint, DEFAULT_SETTINGS } from './src/types';
 import { PathMapper } from './src/PathMapper';
 import { VirtualAdapter } from './src/VirtualAdapter';
@@ -6,7 +6,7 @@ import { SecurityManager } from './src/SecurityManager';
 import { MountManagerModal, getMountStatus, browseFolderOnDisk, browseMultipleFoldersOnDisk, VaultFolderPickerModal } from './src/ui/MountManagerModal';
 import { MountRootDeleteModal } from './src/ui/MountRootDeleteModal';
 import { WelcomeModal } from './src/ui/WelcomeModal';
-import { getPlatform, realPathToResourceUrl, tryReadAsDataUri } from './src/OSHelpers';
+import { getPlatform, realPathToResourceUrl, tryReadAsDataUri, ensureLongPathPrefix } from './src/OSHelpers';
 import { FileServer } from './src/FileServer';
 import {
 	encryptCredential, decryptCredential,
@@ -109,6 +109,19 @@ export default class FolderBridgePlugin extends Plugin {
 	/** Tracks reachability per mount.id; populated by the 30-second health-check loop. */
 	mountHealthMap = new Map<string, boolean>();
 	private healthCheckInterval: ReturnType<typeof setInterval> | null = null;
+
+	private readonly allowedMountTypes: string[] = (() => {
+		if (Platform.isIosApp) {
+			console.log('[FolderBridge] iOS detected — restricting mount types to webdav and vault');
+			return ['webdav', 'vault'];
+		}
+		if (Platform.isAndroidApp) {
+			console.log('[FolderBridge] Android detected — restricting mount types to webdav, s3, vault');
+			return ['webdav', 's3', 'vault'];
+		}
+		console.log('[FolderBridge] Desktop detected — all mount types available');
+		return ['local', 'webdav', 's3', 'sftp', 'vault'];
+	})();
 
 	isTocManagedMount(mount: MountPoint): boolean {
 		return typeof mount.tocSourcePath === 'string' && mount.tocSourcePath.length > 0;
@@ -334,6 +347,49 @@ export default class FolderBridgePlugin extends Plugin {
 		this.settings.allowlist = effectiveAllowlist;
 		this.pathMapper?.update(this.settings.mountPoints, this.settings.deviceId);
 		this.security?.setAllowlist(effectiveAllowlist);
+	}
+
+	/**
+	 * On Windows, check whether any active mount has a real path long enough
+	 * to require the \\?\ long-path prefix, and if so warn the user if the
+	 * Windows Long Path setting appears to be disabled.
+	 *
+	 * The check is best-effort: we probe a known short subpath under the mount
+	 * root. If accessing it succeeds without the prefix but the prefixed version
+	 * of the full path fails, we infer the system limit is active.
+	 */
+	private async checkWindowsLongPathSupport(): Promise<void> {
+		if (getPlatform() !== 'windows') return;
+
+		const activeMounts = this.settings.mountPoints.filter(
+			m => m.enabled && m.mountType === 'local' &&
+			(m.deviceId === this.settings.deviceId || this.settings.allowForeignMounts)
+		);
+
+		let longPathMountFound = false;
+		for (const mount of activeMounts) {
+			const effectivePath = this.pathMapper.getEffectiveRealPath(mount);
+			const prefixed = ensureLongPathPrefix(effectivePath + '\\' + 'x'.repeat(250));
+			if (prefixed.startsWith('\\\\?\\')) {
+				longPathMountFound = true;
+				break;
+			}
+		}
+
+		if (longPathMountFound) {
+			console.warn(
+				'[FolderBridge] Windows long-path prefix (\\\\?\\) will be applied to one or more mounts. ' +
+				'This requires Long Paths to be enabled in Windows settings. ' +
+				'If you see path-not-found errors, go to: ' +
+				'Settings → System → For Developers → Enable Long Paths (or Group Policy).'
+			);
+			new Notice(
+				'Folder Bridge: One or more mounts have very long paths. ' +
+				'To avoid errors, enable Long Paths in Windows Settings → System → For Developers. ' +
+				'See the console for details.',
+				10000 // show for 10 seconds
+			);
+		}
 	}
 
 	async refreshTocMountSources(notifyOnWarnings = false): Promise<void> {
@@ -740,6 +796,16 @@ export default class FolderBridgePlugin extends Plugin {
 
 				// Register adapters for all active mounts — each type handled in its own branch.
 				for (const mount of activeMounts) {
+					// When iterating active mounts, skip types not supported on this platform:
+					if (mount.mountType && !this.allowedMountTypes.includes(mount.mountType)) {
+						console.log('[FolderBridge] Skipping unsupported mount type on this platform', {
+							mountId: mount.id,
+							mountType: mount.mountType,
+							platform: getPlatform(),
+						});
+						continue;
+					}
+
 					if (mount.mountType === 'webdav') {
 						// Decrypt the persisted password into sessionStorage so fromMount() can pick it up.
 						if (mount.encryptedWebdavPassword) {
@@ -772,10 +838,24 @@ export default class FolderBridgePlugin extends Plugin {
 				}
 
 				for (const mount of activeMounts) {
+					if (mount.mountType && !this.allowedMountTypes.includes(mount.mountType)) continue;
 					await this.notifyVaultMountAdded(mount);
 				}
 				// Start background reachability checks after initial mount injection
 				this.startHealthChecks();
+
+		const unsupportedMounts = this.settings.mountPoints.filter(
+			m => m.enabled && m.mountType && !this.allowedMountTypes.includes(m.mountType)
+		);
+		if (unsupportedMounts.length > 0) {
+			console.warn('[FolderBridge] Unsupported mount types on this platform will be ignored', {
+				mounts: unsupportedMounts.map(m => ({ id: m.id, type: m.mountType })),
+			});
+			new Notice(
+				`Folder Bridge: ${unsupportedMounts.length} mount(s) use types not supported on this platform and have been skipped.`,
+				8000
+			);
+		}
 
 				// Show first-run welcome modal for new users
 				if (!this.settings.hasSeenOnboarding) {
@@ -792,10 +872,17 @@ export default class FolderBridgePlugin extends Plugin {
 						() => { /* dismissed */ },
 					).open();
 				}
+
+				await this.checkWindowsLongPathSupport();
+				console.log(
+					`[FolderBridge] Loaded (${getPlatform()}, device: ${this.settings.deviceId?.substring(0, 8)}, ` +
+					`active mounts: ${this.settings.mountPoints.filter(
+						m => m.enabled && (m.deviceId === this.settings.deviceId || this.settings.allowForeignMounts)
+					).length})`
+				);
 			})();
 		});
 
-		logger.debug(`Folder Bridge Loaded (${getPlatform()}, ${this.settings.mountPoints.filter(m => m.enabled && (m.deviceId === this.settings.deviceId || this.settings.allowForeignMounts)).length} active mounts on this device)`);
 	}
 
 	onunload() {

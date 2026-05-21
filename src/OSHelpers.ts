@@ -75,19 +75,58 @@ export async function isSymlink(realPath: string): Promise<boolean> {
 }
 
 /**
- * Returns true when a real path appears to exist on disk (F_OK passes) but
- * threw ENOENT when opened for reading — the fingerprint of an OneDrive /
- * SharePoint "Files On Demand" online-only placeholder on Windows.
+ * Returns true when a real path is a Windows OneDrive / SharePoint
+ * "Files On Demand" online-only placeholder — i.e., the directory entry
+ * exists (F_OK passes) but the file content is not locally available.
  *
- * Intentionally async so it never blocks the event loop.
+ * Detection strategy:
+ *   1. If F_OK fails → file is genuinely absent → return false.
+ *   2. If F_OK passes AND reading the first byte throws ENOENT or EPERM
+ *      → the OS has a stub entry but the data is not local → return true.
+ *   3. Any other outcome → treat as accessible → return false.
+ *
+ * This is intentionally async so it never blocks the event loop during
+ * vault listings.  Always returns false on mobile (fs is null).
  */
 export async function isCloudPlaceholder(realPath: string): Promise<boolean> {
-	try {
-		await fs.promises.access(realPath, fs.constants.F_OK);
-		return true; // path exists on disk but readFile threw ENOENT → placeholder
-	} catch {
-		return false; // genuinely missing
-	}
+    if (!fs || !path) {
+        console.log('[FolderBridge] isCloudPlaceholder: skipped (mobile/no fs)', { realPath });
+        return false;
+    }
+
+    // Step 1: does the entry exist at all?
+    try {
+        await fs.promises.access(realPath, fs.constants.F_OK);
+    } catch {
+        console.log('[FolderBridge] isCloudPlaceholder: file absent (F_OK failed)', { realPath });
+        return false; // genuinely missing
+    }
+
+    // Step 2: try to open and read the first byte.
+    // OneDrive/SharePoint stubs fail here with ENOENT or EPERM even though
+    // F_OK passed.  A real local file will succeed (or throw for other reasons
+    // we do not interpret as placeholder).
+    let fh: import('fs').promises.FileHandle | null = null;
+    try {
+        fh = await fs.promises.open(realPath, fs.constants.O_RDONLY);
+        const buf = Buffer.alloc(1);
+        await fh.read(buf, 0, 1, 0);
+        console.log('[FolderBridge] isCloudPlaceholder: file is local', { realPath });
+        return false; // readable → not a placeholder
+    } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        const isPlaceholder = code === 'ENOENT' || code === 'EPERM';
+        console.log('[FolderBridge] isCloudPlaceholder: read probe result', {
+            realPath,
+            errorCode: code,
+            isPlaceholder,
+        });
+        return isPlaceholder;
+    } finally {
+        if (fh) {
+            try { await fh.close(); } catch { /* ignore close errors */ }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -438,4 +477,27 @@ export function translateFsError(err: NodeJS.ErrnoException, op: string): string
 		default:
 			return `${op}: ${err.message}`;
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Runtime capability checks
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns true when fs.promises.cp is available in the current Node/Electron
+ * runtime (requires Node ≥ 16.7 / Electron ≥ 19).
+ *
+ * Used by VirtualAdapter to guard the EXDEV cross-device move fallback so
+ * that the error surface is clear if the runtime is too old.
+ */
+export function fsCpAvailable(): boolean {
+	const available = !!(fs && typeof (fs.promises as typeof fs.promises & { cp?: unknown }).cp === 'function');
+	if (!available) {
+		console.warn(
+			'[FolderBridge] fs.promises.cp is not available in this Electron runtime. ' +
+			'Cross-device moves (e.g. between different Windows drive letters) will fail. ' +
+			'Please update Obsidian to a version using Electron ≥ 19.'
+		);
+	}
+	return available;
 }
