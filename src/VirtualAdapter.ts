@@ -16,6 +16,7 @@ import {
 	isReservedWindowsFilename,
 	translateFsError,
 	isCloudPlaceholder,
+	fsCpAvailable,
 	EMBEDDABLE_MIME,
 } from './OSHelpers';
 
@@ -1208,12 +1209,27 @@ export class VirtualAdapter {
 				const err = e as NodeJS.ErrnoException;
 				if (err.code === 'EXDEV') {
 					// Cross-device move (e.g. different drive letters on Windows):
-					// fall back to copy-then-delete so the operation succeeds transparently.
-					// Use fs.promises.cp so that both files and directories are handled.
+					// fall back to copy-then-delete.
+					console.log('[FolderBridge] VirtualAdapter.rename: EXDEV caught, attempting copy-then-delete fallback', {
+						srcReal,
+						dstReal,
+					});
+					if (!fsCpAvailable()) {
+						throw new Error(
+							'Folder Bridge: Cannot complete cross-device move — ' +
+							'fs.promises.cp is unavailable in this Electron runtime. ' +
+							'Please update Obsidian.'
+						);
+					}
 					await fs.promises.cp(srcReal, dstReal, { recursive: true });
 					await fs.promises.rm(srcReal, { recursive: true });
+					console.log('[FolderBridge] VirtualAdapter.rename: cross-device copy-then-delete succeeded', {
+						srcReal,
+						dstReal,
+					});
 					return;
 				}
+				// Re-throw all other errors with a translated message
 				throw new Error(`Folder Bridge: ${translateFsError(err, 'rename')}`);
 			}
 			return;

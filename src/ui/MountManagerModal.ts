@@ -333,17 +333,35 @@ export class MountManagerModal extends Modal {
 					.onChange(val => toggleSections(val as MountType)));
 			toggleSections(this.mountType === 's3' ? 's3' : 'webdav');
 		} else {
+			const typeOptions = (() => {
+				const isIos = require('obsidian').Platform.isIosApp;
+				const isAndroid = require('obsidian').Platform.isAndroidApp;
+
+				if (isIos) {
+					return ['webdav', 'vault'];
+				}
+				if (isAndroid) {
+					return ['webdav', 's3', 'vault'];
+				}
+				return ['local', 'webdav', 's3', 'sftp', 'vault'];
+			})();
+
+			const typeOptionsMap: Record<string, string> = {
+				'local': 'Local filesystem',
+				'vault': 'Another Obsidian vault',
+				'webdav': `${webdav} (Nextcloud, generic)`,
+				's3': `Amazon S3 / ${backblazeB2}`,
+				'sftp': 'SFTP (SSH file transfer)'
+			};
+
 			new Setting(contentEl)
 				.setName('Mount type')
 				.setDesc('Choose the storage backend for this mount point')
-				.addDropdown(drop => drop
-					.addOption('local', 'Local filesystem')
-					.addOption('vault', 'Another Obsidian vault')
-					.addOption('webdav', `${webdav} (Nextcloud, generic)`)
-					.addOption('s3', `Amazon S3 / ${backblazeB2}`)
-					.addOption('sftp', 'SFTP (SSH file transfer)')
-					.setValue(this.mountType)
-					.onChange(val => toggleSections(val as MountType)));
+				.addDropdown(drop => {
+					typeOptions.forEach(t => drop.addOption(t, typeOptionsMap[t]));
+					drop.setValue(this.mountType)
+					.onChange(val => toggleSections(val as MountType));
+				});
 			toggleSections(this.mountType);
 		} // end else (desktop only)
 

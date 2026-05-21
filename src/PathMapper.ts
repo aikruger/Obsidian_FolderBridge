@@ -1,6 +1,7 @@
 import { normalizePath } from 'obsidian';
 import { MountPoint } from './types';
 import { loadOptionalNodeModule } from './runtimeNode';
+import { normalizeForComparison } from './OSHelpers';
 // Node.js builtins are lazy-loaded so the plugin still loads on mobile
 const path: typeof import('path') = loadOptionalNodeModule<typeof import('path')>('path') ?? null as never;
 
@@ -32,12 +33,23 @@ export class PathMapper {
 	update(mounts: MountPoint[], deviceId: string = ''): void {
 		this.currentDeviceId = deviceId;
 		this.mounts = mounts.filter(m => m.enabled);
-		// Build a sorted, pre-normalized lookup cache so hot-path methods
-		// (getMountForPath, getMountByVirtualPath, …) never sort or normalize
-		// inside their loops.
 		this.sortedMountCache = this.mounts
 			.map(m => ({ mount: m, normalizedVirtualPath: normalizePath(m.virtualPath) }))
 			.sort((a, b) => b.normalizedVirtualPath.length - a.normalizedVirtualPath.length);
+		console.log('[FolderBridge] PathMapper.update', {
+			deviceId: deviceId?.substring(0, 8),
+			enabledMountCount: this.mounts.length,
+			mountIds: this.mounts.map(m => m.id),
+		});
+	}
+
+	/**
+	 * Normalise a real filesystem path for cross-platform equality comparison.
+	 * On Windows (NTFS, case-insensitive) this lowercases the path so that
+	 * 'C:\Docs' and 'c:\docs' resolve to the same mount.  No-op on POSIX.
+	 */
+	private normalizeReal(p: string): string {
+		return normalizeForComparison(p);
 	}
 
 	getMounts(): MountPoint[] {
@@ -49,10 +61,16 @@ export class PathMapper {
 	 * falling back to the original realPath if no override exists.
 	 */
 	getEffectiveRealPath(mount: MountPoint): string {
-		if (this.currentDeviceId && mount.deviceOverrides && mount.deviceOverrides[this.currentDeviceId]) {
-			return mount.deviceOverrides[this.currentDeviceId];
-		}
-		return mount.realPath;
+		const raw = (this.currentDeviceId && mount.deviceOverrides?.[this.currentDeviceId])
+			? mount.deviceOverrides[this.currentDeviceId]
+			: mount.realPath;
+		const result = this.normalizeReal(raw);
+		console.log('[FolderBridge] PathMapper.getEffectiveRealPath', {
+			mountId: mount.id,
+			raw,
+			normalized: result,
+		});
+		return result;
 	}
 
 	/**
@@ -120,6 +138,12 @@ export class PathMapper {
 	toVirtualPath(realPath: string, mount: MountPoint): string {
 		const effectiveRealPath = this.getEffectiveRealPath(mount);
 		const rel = path.relative(effectiveRealPath, realPath);
+		console.log('[FolderBridge] PathMapper.toVirtualPath', {
+			mountId: mount.id,
+			realPath,
+			effectiveRealPath,
+			rel,
+		});
 		if (!rel || rel.startsWith('..')) return normalizePath(mount.virtualPath);
 		return normalizePath(mount.virtualPath + '/' + rel.split(path.sep).join('/'));
 	}

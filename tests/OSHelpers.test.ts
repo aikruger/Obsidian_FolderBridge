@@ -295,15 +295,13 @@ describe('OSHelpers', () => {
 			expect(result).toBe(false);
 		});
 
-		it('returns true for a path that exists on disk (simulates cloud placeholder fingerprint)', async () => {
-			// A cloud placeholder (e.g. OneDrive Files On Demand) passes F_OK even
-			// though readFile would throw ENOENT. A real file on disk also passes
-			// F_OK, which is sufficient to verify the true branch of isCloudPlaceholder.
-			const tmpFile = path.join(os.tmpdir(), `fb-placeholder-test-${Date.now()}.md`);
-			await fs.promises.writeFile(tmpFile, '');
+		it('returns false for a real local file that can be read', async () => {
+			// With the new 2-step verification, a real local file should return false.
+			const tmpFile = path.join(os.tmpdir(), `fb-placeholder-test-real-${Date.now()}.md`);
+			await fs.promises.writeFile(tmpFile, 'some content');
 			try {
 				const result = await isCloudPlaceholder(tmpFile);
-				expect(result).toBe(true);
+				expect(result).toBe(false);
 			} finally {
 				await fs.promises.unlink(tmpFile);
 			}
