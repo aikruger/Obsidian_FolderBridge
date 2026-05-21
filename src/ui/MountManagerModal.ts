@@ -37,8 +37,8 @@ export async function browseFolderOnDisk(title = 'Select folder', defaultPath?: 
 		const electron = runtimeRequire?.('electron');
 		// Electron ≥ 14 ships remote via @electron/remote; Obsidian re-exports
 		// it on the electron object so both old and new versions work here.
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-		const dialog: ElectronDialog | undefined = (electron as Record<string, unknown>)?.remote?.dialog ?? (electron as Record<string, unknown>)?.dialog;
+		// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment
+		const dialog: ElectronDialog | undefined = ((electron)?.remote?.dialog) ?? ((electron)?.dialog);
 		if (!dialog?.showOpenDialog) {
 			new Notice('Native folder browser is unavailable. Please type the path manually.');
 			return null;
@@ -70,8 +70,8 @@ export async function browseMultipleFoldersOnDisk(title = 'Select folders', defa
 		const runtimeRequire = getRuntimeRequire();
 		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
 		const electron = runtimeRequire?.('electron');
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-		const dialog: ElectronDialog | undefined = (electron as Record<string, unknown>)?.remote?.dialog ?? (electron as Record<string, unknown>)?.dialog;
+		// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment
+		const dialog: ElectronDialog | undefined = ((electron)?.remote?.dialog) ?? ((electron)?.dialog);
 		if (!dialog?.showOpenDialog) {
 			new Notice('Native folder browser is unavailable. Please type the path manually.');
 			return null;
@@ -184,6 +184,8 @@ export class MountManagerModal extends Modal {
 	private virtualPath = '';
 	private realPath = '';
 	private readOnly = false;
+	private allowDropIn = true;
+	private allowCrossBoundaryMove = true;
 	private label = '';
 	private useFolderNameAsLabel = false;
 	// WebDAV fields (password never persisted to data.json)
@@ -238,6 +240,8 @@ export class MountManagerModal extends Modal {
 			this.virtualPath = editMount.virtualPath;
 			this.realPath = editMount.realPath;
 			this.readOnly = editMount.readOnly;
+			this.allowDropIn = editMount.allowDropIn ?? true;
+			this.allowCrossBoundaryMove = editMount.allowCrossBoundaryMove ?? true;
 			this.label = editMount.label ?? '';
 			// WebDAV
 			this.webdavUrl = editMount.webdavUrl ?? '';
@@ -835,12 +839,40 @@ export class MountManagerModal extends Modal {
 			});
 
 		// ── Read-only ──────────────────────────────────────────────────────
+		let allowDropInToggle: import('obsidian').ToggleComponent | null = null;
+		let allowCrossBoundaryMoveToggle: import('obsidian').ToggleComponent | null = null;
+
 		new Setting(contentEl)
 			.setName('Read-only')
 			.setDesc(`When enabled, ${this.pluginName} will refuse any write operations to this mount`)
 			.addToggle(toggle => toggle
 				.setValue(this.readOnly)
-				.onChange(val => { this.readOnly = val; }));
+				.onChange(val => {
+					this.readOnly = val;
+					if (allowDropInToggle) allowDropInToggle.setDisabled(val);
+					if (allowCrossBoundaryMoveToggle) allowCrossBoundaryMoveToggle.setDisabled(val);
+				}));
+
+		new Setting(contentEl)
+			.setName('Allow drop-in (write new files)')
+			.setDesc('When enabled, new files created or pasted inside this mount are written to the remote/real location.')
+			.addToggle(toggle => {
+				allowDropInToggle = toggle;
+				toggle.setValue(this.allowDropIn !== false)
+					.setDisabled(this.readOnly)
+					.onChange(val => { this.allowDropIn = val; });
+			});
+
+		new Setting(contentEl)
+			.setName('Allow cross-boundary moves')
+			.setDesc('When enabled, files can be dragged/moved between this mount and the vault or other mounts.')
+			.addToggle(toggle => {
+				allowCrossBoundaryMoveToggle = toggle;
+				toggle.setValue(this.allowCrossBoundaryMove !== false)
+					.setDisabled(this.readOnly)
+					.onChange(val => { this.allowCrossBoundaryMove = val; });
+			});
+
 		// ── Advanced (collapsible) ─────────────────────────────────────────────
 		const details = contentEl.createEl('details', { cls: 'folderbridge-advanced' });
 		// File-watcher settings are desktop-only; hide the entire Advanced section on mobile.
@@ -1058,6 +1090,8 @@ export class MountManagerModal extends Modal {
 					realPath: prefix,
 					enabled: this.editMount ? this.editMount.enabled : true,
 					readOnly: this.readOnly,
+					allowDropIn: this.allowDropIn,
+					allowCrossBoundaryMove: this.allowCrossBoundaryMove,
 					label: this.label || undefined,
 					mountType: 's3',
 					s3Bucket: this.s3Bucket,
@@ -1113,6 +1147,8 @@ export class MountManagerModal extends Modal {
 					realPath: remotePath,
 					enabled: this.editMount ? this.editMount.enabled : true,
 					readOnly: this.readOnly,
+					allowDropIn: this.allowDropIn,
+					allowCrossBoundaryMove: this.allowCrossBoundaryMove,
 					label: this.label || undefined,
 					mountType: 'sftp',
 					sftpHost: this.sftpHost,
@@ -1175,6 +1211,8 @@ export class MountManagerModal extends Modal {
 					realPath: remotePath,
 					enabled: this.editMount ? this.editMount.enabled : true,
 					readOnly: this.readOnly,
+					allowDropIn: this.allowDropIn,
+					allowCrossBoundaryMove: this.allowCrossBoundaryMove,
 					label: this.label || undefined,
 					mountType: 'webdav',
 					webdavUrl: this.webdavUrl,
@@ -1226,6 +1264,8 @@ export class MountManagerModal extends Modal {
 				realPath: this.realPath,
 				enabled: true,
 				readOnly: this.readOnly,
+				allowDropIn: this.allowDropIn,
+				allowCrossBoundaryMove: this.allowCrossBoundaryMove,
 				label: this.label || undefined,
 			},
 			[], // Full existing-mount check is done again by the plugin's addMount() / updateMount()
@@ -1269,6 +1309,8 @@ export class MountManagerModal extends Modal {
 				realPath: this.realPath,
 				enabled: this.editMount ? this.editMount.enabled : true,
 				readOnly: this.readOnly,
+				allowDropIn: this.allowDropIn,
+				allowCrossBoundaryMove: this.allowCrossBoundaryMove,
 				label: this.label || undefined,
 				mountType: this.mountType === 'local' ? undefined : this.mountType,
 				watcherDebounceMs: this.watcherDebounceMs,

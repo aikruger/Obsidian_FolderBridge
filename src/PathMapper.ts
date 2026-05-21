@@ -64,6 +64,20 @@ export class PathMapper {
 		return this.sortedMountCache.find(({ normalizedVirtualPath }) => normalizedVirtualPath === n)?.mount;
 	}
 
+	/** Returns the MountPoint whose virtualPath is a prefix of the given normalized path, or null. */
+	findMount(normalizedPath: string): MountPoint | null {
+		for (const mount of this.mounts) {
+			const prefix = mount.virtualPath.endsWith('/')
+				? mount.virtualPath
+				: mount.virtualPath + '/';
+			if (normalizedPath === mount.virtualPath || normalizedPath.startsWith(prefix)) {
+				// Don't log in the hot path
+				return mount;
+			}
+		}
+		return null;
+	}
+
 	/**
 	 * Returns the mount that owns the given virtual path (the path is the
 	 * mount root OR a descendant of it).  Returns undefined if the path

@@ -18,6 +18,7 @@ import { WebDAVAdapter } from './src/WebDAVAdapter';
 import { S3Adapter } from './src/S3Adapter';
 import { SFTPAdapter } from './src/SFTPAdapter';
 import { logger } from './src/logger';
+import { CrossBoundaryMover } from './src/CrossBoundaryMover';
 import { loadOptionalNodeModule } from './src/runtimeNode';
 import { replayMountContentsToVault } from './src/mountScan';
 import { parseTocConfig, serializeTocConfig } from './src/TocConfig';
@@ -1028,9 +1029,14 @@ export default class FolderBridgePlugin extends Plugin {
 			}
 		);
 
+		const crossBoundaryMover = new CrossBoundaryMover(this.app, this.virtualAdapter, this.pathMapper);
+		this.virtualAdapter.setCrossBoundaryMover(crossBoundaryMover);
+
+		logger.debug('[FolderBridge] CrossBoundaryMover wired into VirtualAdapter');
+
 		// Wrap with a Proxy so that any undocumented methods on the original
 		// adapter (internal Obsidian APIs) still work transparently.
-		vault.adapter = new Proxy(this.virtualAdapter, {
+		vault.adapter = new Proxy(this.virtualAdapter as unknown as DataAdapter, {
 			get(target, prop, receiver) {
 				// If VirtualAdapter has the property, use it
 				if (prop in target) {
@@ -1064,7 +1070,7 @@ export default class FolderBridgePlugin extends Plugin {
 				// eslint-disable-next-line @typescript-eslint/no-unsafe-return
 				return orig ? Object.getPrototypeOf(orig) : Object.getPrototypeOf(target);
 			},
-		}) as DataAdapter;
+		});
 
 		// Obsidian's renderer calls Vault.getResourcePath(TFile) directly — it does NOT
 		// go through the adapter. We must also patch the vault-level method so that
@@ -2639,7 +2645,7 @@ class FolderBridgeSettingTab extends PluginSettingTab {
 								const parsed = JSON.parse(text) as unknown;
 								const mounts: MountPoint[] = Array.isArray(parsed)
 									? (parsed as MountPoint[])                        // legacy bare array
-									: (parsed as Record<string, unknown>).mountPoints ?? [];    // { version, mountPoints }
+									: (parsed as Record<string, unknown>).mountPoints as MountPoint[] ?? [];    // { version, mountPoints }
 								if (!Array.isArray(mounts) || mounts.length === 0) {
 									new Notice(`${this.plugin.manifest.name}: no mount points found in the selected file.`);
 									return;

@@ -17,6 +17,11 @@ export interface MountPoint {
 	ignoreList?: string[]; // List of file/folder names to ignore for this specific mount
 	/** Limits which file types are exposed to Obsidian for this mount. */
 	visibleFileFilter?: MountVisibleFileFilter;
+	/** Allow writing new files created inside this mount directly to the backend. (default: true) */
+	allowDropIn?: boolean;
+	/** Allow drag-and-drop or rename operations between this mount and the vault or other mounts. (default: true) */
+	allowCrossBoundaryMove?: boolean;
+
 	// Per-mount watcher settings (all optional; fall back to built-in defaults)
 	watcherDebounceMs?: number;       // Debounce threshold for change events (default 300 ms)
 	watcherUsePolling?: boolean;      // Use polling instead of native fs events (for NAS/network drives)
@@ -169,6 +174,8 @@ export interface TocFileMount {
 	watcherPollingIntervalMs?: number;
 	watcherCreateFilter?: 'all' | 'markdown-only';
 	watcherSuppressAllEvents?: boolean;
+	allowDropIn?: boolean;
+	allowCrossBoundaryMove?: boolean;
 	maxFiles?: number;
 	deviceOverrides?: Record<string, string>;
 }

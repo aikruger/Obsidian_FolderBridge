@@ -47,8 +47,10 @@ function getSafeStorage(): SafeStorage | null {
         // safeStorage lives in the main process; Obsidian re-exports it via remote.
         // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
         const ss: SafeStorage | undefined =
-            (electron as Record<string, unknown>)?.remote?.safeStorage ??
-            (electron as Record<string, unknown>)?.safeStorage;
+            // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+            ((electron)?.remote?.safeStorage) ??
+            // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+            ((electron)?.safeStorage);
         return ss ?? null;
     } catch {
         return null;
