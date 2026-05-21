@@ -47,6 +47,7 @@ export class VirtualAdapter {
 	private isIgnored: (name: string, mount: MountPoint, mountRelativePath?: string) => boolean;
 	/** WebDAV client instances keyed by mount.id, managed by the plugin. */
 	private webdavAdapters: Map<string, WebDAVAdapter> = new Map();
+	private crossBoundaryMover: import('./CrossBoundaryMover').CrossBoundaryMover | null = null;
 	/** S3 / Backblaze B2 client instances keyed by mount.id. */
 	private s3Adapters: Map<string, S3Adapter> = new Map();
 	/** SFTP client instances keyed by mount.id. */
@@ -106,6 +107,11 @@ export class VirtualAdapter {
 		} catch {
 			// Best-effort only: the delete already succeeded on the backend.
 		}
+	}
+
+	setCrossBoundaryMover(mover: import('./CrossBoundaryMover').CrossBoundaryMover): void {
+		this.crossBoundaryMover = mover;
+		logger.debug('[FolderBridge] CrossBoundaryMover registered with VirtualAdapter');
 	}
 
 	/** Register the FileServer instance so getResourcePath can use it for video/audio. */
@@ -632,6 +638,20 @@ export class VirtualAdapter {
 		const mount = this.pathMapper.getMountForPath(normalizedPath);
 		if (mount) {
 			if (mount.readOnly) { this.warnReadOnly(mount); return; }
+
+			// New: respect per-mount allowDropIn setting
+			if (mount.allowDropIn === false) {
+				logger.debug('[FolderBridge] write blocked — allowDropIn=false', { mountId: mount.id, path: normalizedPath });
+				new Notice(`Folder Bridge: Writing new files to "${mount.virtualPath}" is disabled.`);
+				return;
+			}
+
+			logger.debug('[FolderBridge VirtualAdapter] write()', {
+				path: normalizedPath,
+				mountId: mount.id,
+				mountType: mount.mountType,
+				bytes: typeof data === 'string' ? data.length : (data as unknown as ArrayBuffer).byteLength,
+			});
 			if (this.isPathIgnored(normalizedPath, mount)) throw new Error(`Folder Bridge: Cannot write to ignored path "${normalizedPath}"`);
 			this.assertVisibleMountFile(normalizedPath, mount);
 			const webdav = this.getWebDAV(mount);
@@ -1090,6 +1110,12 @@ export class VirtualAdapter {
 	// ------------------------------------------------------------------
 
 	async rename(normalizedPath: string, newNormalizedPath: string): Promise<void> {
+		logger.debug('[FolderBridge VirtualAdapter] rename()', {
+			src: normalizedPath,
+			dst: newNormalizedPath,
+			srcMount: this.pathMapper.findMount(normalizedPath)?.id ?? 'vault',
+			dstMount: this.pathMapper.findMount(newNormalizedPath)?.id ?? 'vault',
+		});
 		const rootMount = this.pathMapper.getMountByVirtualPath(normalizedPath);
 		if (rootMount) {
 			// The user dragged or moved the mount root folder in the file explorer.
@@ -1193,10 +1219,27 @@ export class VirtualAdapter {
 			return;
 		}
 
-		// Cross-mount or cross-adapter rename is not atomic – surface a clear error
+		// Cross-boundary move: src and dst are on different mounts or one is in the plain vault.
+		// Delegate to CrossBoundaryMover which does read → write → delete atomically at application level.
+		if (this.crossBoundaryMover) {
+			logger.debug('[FolderBridge VirtualAdapter] rename() delegating cross-boundary move', {
+				src: normalizedPath,
+				dst: newNormalizedPath,
+			});
+			// Determine if source is a folder
+			const srcStat = await this.stat(normalizedPath).catch(() => null);
+			if (srcStat?.type === 'folder') {
+				await this.crossBoundaryMover.moveFolderCrossBoundary(normalizedPath, newNormalizedPath, 'rename→folder');
+			} else {
+				await this.crossBoundaryMover.moveCrossBoundary(normalizedPath, newNormalizedPath, 'rename→file');
+			}
+			return;
+		}
+		// CrossBoundaryMover not yet wired up — fall back to error
 		throw new Error(
-			`Folder Bridge: Cannot move "${normalizedPath}" to "${newNormalizedPath}" across mount boundaries. ` +
-			`Please copy the file manually instead.`
+			`Folder Bridge: Cannot move between different mounts or between a mount and the vault ` +
+			`("${normalizedPath}" → "${newNormalizedPath}"). ` +
+			`Please update your plugin version or report this as a bug.`
 		);
 	}
 
